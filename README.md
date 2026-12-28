@@ -33,7 +33,11 @@ This repo is a marketplace hosting a single plugin:
 - `plugins/kestrel/` — the plugin itself:
   - `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json` — host manifests.
   - `.lsp.json` — `kestrel-lsp` configuration for `.ks` files.
-  - `skills/kestrel/SKILL.md` — the Kestrel language guide (source of truth).
+  - `skills/kestrel/` — the Kestrel language guide: `SKILL.md` plus side files
+    (closures, references, types, ownership, patterns, std, flock, diagnostics).
+    It is a copy of `.claude/skills/write-kestrel/` in
+    [kestrellang/kestrel](https://github.com/kestrellang/kestrel); edit it there
+    and copy it over.
 
 ## Editor extension (VS Code / Cursor)
 
