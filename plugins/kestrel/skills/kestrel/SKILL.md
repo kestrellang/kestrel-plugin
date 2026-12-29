@@ -1,711 +1,375 @@
 ---
 name: kestrel
-description: Use when writing, editing, reviewing, or explaining Kestrel source code, examples, packages, syntax, semantics, or tooling.
+description: 'How to write Kestrel code that compiles today: program skeleton, syntax, labels, references and slices, closures, ownership, patterns, protocols, the std, flock packages and toolchains, and fixes for common errors. Use when writing, editing, reviewing or explaining Kestrel source code, examples, packages or tooling.'
 ---
 
-# Kestrel Skill
+# Writing Kestrel
 
-Use this guide when writing, editing, reviewing, or explaining Kestrel source
-code. Kestrel is a statically typed, expression-oriented systems language with
-Swift-like syntax, copy-by-default value semantics, explicit
-borrowing/mutating/consuming parameter modes, RAII cleanup, nominal structs and
-enums, protocol-constrained generics, opaque (`some`) types, and pattern
-matching.
+Statically typed, copy-by-default value semantics, explicit access modes
+(borrowing / `mutating` / `consuming`), protocol-based generics (monomorphized),
+second-class references, RAII. Statements end in `;`.
 
-Prefer these rules over assumptions from Swift, Rust, Kotlin, TypeScript, or C.
+This file is the core. Go deeper in the side files:
 
-# Install And Tools
+| Need | Read |
+|---|---|
+| `&T`, `&Slice[T]`, `&StringSlice`, views, `Indirection`, decay | [references.md](references.md) |
+| Closure kinds (`mutating` / `consuming` / `any`, generic `some` closures), captures, E624/E507 | [closures.md](closures.md) |
+| Primitives, sugar, strings, existentials, `not Copyable` / `not Static` / `not Sized`, extensions, derive | [types.md](types.md) |
+| Which std module has what, common call shapes (files, processes, time, collections), first-party packages | [stdlib.md](stdlib.md) |
+| Copy vs clone vs move, `consuming`, partial moves, `deinit`, move-only generics | [ownership.md](ownership.md) |
+| Pattern forms: or, struct, array/rest, ranges, `@` bindings, if-let chains | [patterns.md](patterns.md) |
+| Installing (`jessup`), packages, `flock.toml`, dependencies, imports across packages | [flock.md](flock.md) |
+| An error code (`E113`, `E497`, …) and its usual fix | [diagnostics.md](diagnostics.md) |
+| Exact signatures of any std item | the std source the compiler loads (below), or https://kestrel-lang.com/reference/stdlib |
+| Full language reference | https://kestrel-lang.com/docs |
 
-Install Kestrel with the official install script:
+**Check the std before you call it.** It is renamed between releases, so don't
+trust a remembered spelling. `kestrel build --verbose file.ks` prints
+`Loading stdlib from <dir>`; grep that directory (`rg 'func readText' <dir>`).
+It is normally `<toolchain>/lib/std` next to the `kestrel` binary, or
+`$KESTREL_STD` when set.
 
-```sh
-curl -fsSL https://kestrel-lang.com/install | sh
-jessup install preview
-kestrel --version
-flock --help
-```
-
-Jessup manages compiler toolchains:
-
-```sh
-jessup install preview
-jessup install nightly
-jessup install 6.0
-jessup list
-jessup show
-jessup default preview-0.16.0
-jessup update
-```
-
-Flock is Kestrel's package manager:
-
-```sh
-flock init
-flock check
-flock build
-flock run
-flock update
-flock publish
-```
-
-Install the Kestrel editor extension (VS Code / Cursor) from the latest
-`kestrel-vscode` release — download the `.vsix` for your platform and install it:
-
-```sh
-code --install-extension path/to/kestrel-<target>.vsix
-```
-
-To install from the latest GitHub release:
-
-```sh
-target="$(case "$(uname -s)-$(uname -m)" in
-  Darwin-arm64) echo darwin-arm64 ;;
-  Darwin-x86_64) echo darwin-x64 ;;
-  Linux-x86_64) echo linux-x64 ;;
-  *) echo unsupported; exit 1 ;;
-esac)"
-gh release download --repo kestrellang/kestrel-vscode --pattern "kestrel-${target}.vsix" --clobber
-code --install-extension "kestrel-${target}.vsix"
-```
-
-Open a `.ks` file or a folder containing `flock.toml`. The extension uses
-`kestrel-lsp` from `PATH`; Jessup installs and links it with the active
-toolchain.
-
-Minimal `flock.toml`:
-
-```toml
-[package]
-name = "my-package"
-version = "0.1.0"
-description = ""
-author = ""
-license = ""
-repository = ""
-
-[dependencies]
-"kestrel/quill" = "^0.1.0"
-```
-
-# Core Syntax
-
-Use `let` for immutable bindings and `var` for mutable bindings. Semicolons are
-required after statements.
+## Program skeleton
 
 ```kestrel
-let answer: Int64 = 42;
-let message = "hello";
-var count = 0; // Int64
-count = count + 1;
-```
+module Hello
 
-Functions use `func`. A block's final expression can be the return value.
-Single-expression functions can use `=`.
-
-```kestrel
-func add(x: Int64, y: Int64) -> Int64 {
-    x + y
+@main
+func main() -> Int64 {             // exit code; `()`, `!`, `ExitCode` and `T throws E` also work
+    let name = "world";
+    println("hello, \(name)");
+    0
 }
+```
 
-func multiply(x: Int64, y: Int64) -> Int64 = x * y
+- **Every file that declares anything starts with a `module` line** (E414).
+  Without it, its names leak into other modules and the std stops compiling.
+- `@main` marks the entry point; the name `main` alone is not special.
+- Every public std declaration is auto-imported, including `File`, `Process`
+  and `Duration`. Write `import std.x.(A, B)` only to be explicit, and
+  `import M as Alias` / `import M.(A as B)` to rename.
+- Build and run: `kestrel build file.ks -o out && ./out`. `-O 2` builds with LLVM.
+
+## The rules that bite first
+
+1. **Single-name params are positional.** `func add(x: Int64, y: Int64)` is
+   called `add(1, 2)`; `add(x: 1, y: 2)` is E113 "'x' is the parameter's name,
+   not an argument label". Add an external label to require one:
+   `func move(to target: Point)` → `move(to: p)`. There is no `_` label.
+   This applies to std too: `File.readText(path)`, `File.writeText(path, text)`,
+   `Environment.variable("HOME")`.
+2. **Memberwise inits do take labels**: `Point(x: 1, y: 2)`.
+3. **Subscripts and calls both use parens**: `xs(0)`, `dict("k")`, `grid(row: 1, col: 2)`.
+   Square brackets are only for type arguments: `Array[Int64]`, `largest[T]`.
+4. **Logical operators are words**: `and`, `or`, `not`. `!x` is bitwise not;
+   `!` as a type is Never.
+5. **Optional patterns are `some x` and `null`**, not `.Some(x)` / `.None`.
+   `null` is also the empty value: `let n: String? = null;`.
+6. **Enum cases are separated by whitespace, not `;`**: `enum D { case A case B }`.
+7. **Protocol requirements have no trailing `;`.**
+8. **Methods don't declare `self`.** `mutating func` / `consuming func` set
+   the receiver's mode; `static func` has none.
+9. **A mutating call needs a `var`** (a `let` receiver or argument is E203).
+10. **A bare protocol is not a type**: write `any P` (boxed) or `some P` (opaque) — E144.
+
+## Variables and functions
+
+```kestrel
+let x: Int64 = 42;             // immutable
+var count = 0;                 // mutable, inferred Int64
+count += 1;
+
+func add(x: Int64, y: Int64) -> Int64 { x + y }        // last expression is the result
+func double(x: Int64) -> Int64 = x * 2                  // expression body
+func send(to recipient: String, retries: Int64 = 3) { } // label + default
+func reset(mutating p: Point) { p.x = 0; }              // caller passes a var
+func close(consuming f: File) { }                       // takes ownership
 func identity[T](value: T) -> T = value
+func maxOf[T](a: T, b: T) -> T where T: Comparable { if a > b { a } else { b } }
 ```
 
-Generic arguments use square brackets:
+Access mode order in a parameter: `mode label name: Type`
+(`func offset(mutating point p: Point, by delta: Int64)`).
+
+## Structs and enums
 
 ```kestrel
-struct Box[T] {
-    var value: T;
+module Shapes
+
+struct Point: Equatable {
+    var x: Int64
+    var y: Int64
+
+    func sum() -> Int64 { self.x + self.y }
+    mutating func offset(by delta: Int64) { self.x += delta; }
+    static func origin() -> Point { Point(x: 0, y: 0) }
+    func isEqual(to other: Point) -> Bool { self.x == other.x and self.y == other.y }
 }
 
-let box: Box[Int64] = Box(value: 42);
-```
-
-# Strings
-
-Kestrel has four string forms. Double-quoted strings are "cooked" — they process
-escapes and interpolation. A `#`-delimited form is raw: no escapes, no
-interpolation. Triple-quoted forms are multi-line.
-
-```kestrel
-let cooked = "tab\tand newline\n";        // escapes processed
-let raw = #"C:\path\with\no\escapes"#;    // literal backslashes
-let multi = """
-    line one
-    line two
-    """;
-let rawMulti = #"""
-    raw \n stays literal
-    """#;
-```
-
-Interpolate with `\(expr)` inside a cooked string. The brace form `\{expr}` is
-not valid.
-
-```kestrel
-let name = "Ada";
-let count = 3;
-print("Hello \(name), you have \(count) messages");
-print("sum = \(1 + 2)");
-```
-
-# Labels And Access Modes
-
-Single-name parameters are positional at the call site. This is unlike Swift.
-
-```kestrel
-func add(x: Int64, y: Int64) -> Int64 { x + y }
-add(1, 2);
-```
-
-To require a call-site label, write an external label before the internal name:
-
-```kestrel
-func send(to recipient: String) { }
-send(to: "alice@example.com");
-```
-
-Access modes come before the external label and internal name:
-
-```kestrel
-func read(p: Point) -> Int64 { p.x }          // borrowing, default, read-only
-func reset(mutating p: Point) { p.x = 0; }    // caller must pass mutable storage
-func close(consuming f: File) { }             // takes ownership
-
-func offset(mutating point p: Point, by delta: Int64) {
-    p.x = p.x + delta;
-}
-
-var origin = Point(x: 0, y: 0);
-offset(point: origin, by: 5);
-```
-
-`consuming` moves non-copyable values and copies copyable values.
-
-# Methods And Self
-
-Methods do not declare `self` as a parameter. `self` is implicit inside instance
-methods.
-
-```kestrel
-struct Counter {
-    var value: Int64;
-
-    func current() -> Int64 { self.value }
-
-    mutating func increment() {
-        self.value = self.value + 1;
-    }
-
-    static func zero() -> Counter {
-        Counter(value: 0)
-    }
-}
-```
-
-Do not write Rust-style receivers:
-
-```kestrel
-// Wrong:
-func increment(self) { }
-func increment(&self) { }
-```
-
-Receiver behavior follows the method modifier: no modifier borrows `self`,
-`mutating` gives read-write `self`, and `consuming` takes ownership of `self`.
-
-# Values, Ownership, And RAII
-
-Most Kestrel values are copyable by default, including primitives, structs, and
-enums. Types can opt out with `not Copyable`; those values use move semantics.
-
-```kestrel
-struct Point {
-    var x: Int64;
-    var y: Int64;
-}
-
-let p2 = p1;  // copied; both values remain valid
-
-struct File: not Copyable {
-    var handle: Int64;
-
-    deinit {
-        self.close();
-    }
-}
-
-let f2 = f1;  // moved; f1 is no longer valid
-```
-
-Use `deinit` for RAII cleanup. Non-copyable fields make the containing type
-non-copyable unless the type explicitly handles that behavior.
-
-`Cloneable` is for types that are still copyable but need custom copy logic
-instead of a bit-copy. The compiler calls `clone()` automatically wherever the
-value would otherwise be implicitly copied — assignment, argument pass, return —
-and `.clone()` can also be called explicitly. The conformer decides how deep the
-copy goes: a refcounted box just bumps its count, a struct with heap fields
-deep-copies them.
-
-```kestrel
-struct Buffer: Cloneable {
-    var bytes: [UInt8];
-
-    func clone() -> Buffer {
-        Buffer(bytes: self.bytes.clone())
-    }
-}
-
-let a = Buffer(bytes: [1, 2, 3]);
-let b = a;          // implicit clone()
-let c = a.clone();  // explicit
-```
-
-# Types
-
-Common surface types:
-
-- `Bool`, `String`
-- `Int8`, `Int16`, `Int32`, `Int64`
-- `UInt8`, `UInt16`, `UInt32`, `UInt64`
-- `Float16`, `Float32`, `Float64`
-- `()`, unit
-- `!`, never
-- `T?`, optional
-- `[T]`, array
-- `[K: V]`, dictionary
-- `(A, B)`, tuple
-- `(A, B) -> C`, function type
-
-Examples:
-
-```kestrel
-let maybeName: String? = .None;
-let numbers: [Int64] = [1, 2, 3];
-let ages: [String: Int64] = [:];
-let point: (Int64, Int64) = (10, 20);
-let callback: (String) -> Bool = { it == "ok" };
-```
-
-Index collections with parentheses, not brackets — brackets are reserved for
-generic arguments. Tuples use positional `.0` / `.1` access.
-
-```kestrel
-let first = numbers(0);     // not numbers[0]
-let score = ages("ada");
-let x = point.0;
-```
-
-Do not invent implicit conversions. Prefer explicit types when inference is
-ambiguous, especially for empty arrays, `.None`, public APIs, and numeric
-literals.
-
-# Operators
-
-Boolean logic uses the keywords `and`, `or`, and `not` — never `&&`, `||`, or a
-boolean `!`.
-
-```kestrel
-if ready and not waiting { start(); }
-if x == 4 or x == 7 { skip(); }
-let blocked = not allowed;
-```
-
-`!` is never boolean negation. It is the never type, postfix force-unwrap
-(`value!`), and bitwise NOT on integers. Use `not` for booleans.
-
-Other operators are conventional: comparison `==`, `!=`, `<`, `<=`, `>`, `>=`;
-arithmetic `+`, `-`, `*`, `/`, `%`; bitwise `&`, `|`, `^`, `<<`, `>>`; and
-compound assignment `+=`, `-=`, `*=`, `/=`.
-
-# Optionals
-
-`T?` is the optional type. Its values are `.Some(x)` and `.None`; `null` is an
-alias for `.None`.
-
-```kestrel
-var maybe: Int64? = null;       // same as .None
-maybe = .Some(42);
-
-let name: String? = .None;
-```
-
-Unwrap with pattern matching (`if let` / `guard let`), nil-coalescing `??`, or a
-postfix `!` that force-unwraps and traps on `.None`. The `??` default is lazy —
-evaluated only when the value is `.None`. There is no `?.` optional-chaining
-operator.
-
-```kestrel
-let value = maybe ?? 0;               // default when None
-let label = lookup() ?? "anonymous";  // RHS runs only if None
-let forced = maybe!;                  // traps if None
-```
-
-# Structs And Enums
-
-Structs are nominal value types with stored properties, computed properties,
-initializers, methods, static members, and `deinit`.
-
-```kestrel
-struct Size {
-    var width: Int64;
-    var height: Int64;
-}
-
-let size = Size(width: 80, height: 24);  // memberwise initializer
-```
-
-Custom initializer labels follow normal parameter-label rules:
-
-```kestrel
-init(width: Int64, height: Int64) { }           // Size(80, 24)
-init(withWidth width: Int64, height: Int64) { } // Size(withWidth: 80, 24)
-```
-
-Enums are sum types. Cases can be plain, labeled, or positional.
-
-```kestrel
 enum Shape {
     case Circle(radius: Float64)
-    case Rectangle(width: Float64, height: Float64)
-    case Point
+    case Square(side: Float64)
+
+    var area: Float64 {
+        match self {
+            .Circle(radius: r) => 3.14159 * r * r,
+            .Square(side: s) => s * s
+        }
+    }
 }
 
-let shape = Shape.Circle(radius: 5.0);
-
-enum Option[T] {
-    case Some(T)
-    case None
+indirect enum Tree {                     // recursive payloads are boxed
+    case Leaf(Int64)
+    case Node(left: Tree, right: Tree)
 }
 
-let value = Option.Some(42);
-```
-
-Recursive enums require `indirect`:
-
-```kestrel
-indirect enum Tree[T] {
-    case Leaf(value: T)
-    case Node(left: Tree[T], right: Tree[T])
-}
-```
-
-# Pattern Matching And Control Flow
-
-`match` is an expression. Arms use `=>`, not `case`, and all arms must produce
-compatible types.
-
-```kestrel
-match shape {
-    .Circle(radius: r) if r > 10.0 => "large circle",
-    .Circle(radius: _) => "circle",
-    .Rectangle(width: w, height: h) => "rectangle",
-    .Point => "point"
+@main
+func main() -> Int64 {
+    var p = Point(x: 1, y: 2);
+    p.offset(by: 3);
+    println(p.sum());
+    println(Shape.Square(side: 2.0).area);
+    0
 }
 ```
 
-Pattern matching supports enum, tuple, and struct destructuring, literals,
-ranges, wildcards, bindings, guards, and `or` patterns.
+- No custom `init` → a memberwise init labeled by field names. A custom
+  `init(x: Int64, y: Int64)` is positional; `init(atX x: Int64)` is labeled.
+- Structs copy by default. `struct File: not Copyable { deinit { … } }` makes
+  a move-only RAII type; using it after a move is E500.
+- `@derive(Equatable, Hashable, Cloneable, Comparable)` writes the boilerplate
+  (`Equatable`, `Hashable`, `Cloneable`, `Comparable`, `Defaultable`, `Formattable`). Structs with `String`/`Array` fields are
+  `Cloneable`, not `Copyable`.
+- **A hand-written `clone()` must clone each heap field.** Inside `clone()`,
+  `self` is a bitwise copy, so `func clone() -> T { self }` aliases the buffers
+  and double-frees. Prefer `@derive(Cloneable)`.
+
+## Pattern matching and control flow
 
 ```kestrel
-if let .Some(value) = maybeValue {
-    print(value);
+match value {                             // arms from several types, for illustration
+    0 => "zero",
+    1..<10 => "small",
+    .Circle(radius: r) if r > 10.0 => "big circle",
+    some x => "present",
+    null => "absent",
+    _ => "other"
 }
 
-guard let .Some(value) = maybeValue else {
-    return;
-}
+if let some v = dict("key") { }
+guard let some first = xs.first else { return 0; }
+guard let .Ok(text) = File.readText(path) else { return 1; }
+while let some line = lines.next() { }
 
-while let .Some(item) = iterator.next() {
-    process(item);
-}
-
-let sign = if x > 0 { 1 } else if x < 0 { -1 } else { 0 };
+for x in xs { }
+for i in 0..<n { }
+outer: for row in grid { for cell in row { if cell == 0 { break outer; } } }
+loop { if done { break; } }
 ```
 
-`if`, `while`, and `guard` accept several comma-separated clauses — each a
-binding or a boolean condition. All must hold to enter the body (or, for
-`guard`, the `else` is taken).
+`match` arms are separated by `,`; a `match` used as a statement ends in `;`.
+An `is` match (`c is Circle => …`) is never exhaustive, so add `_`.
+
+## Collections
 
 ```kestrel
-if let .Some(x) = a, let .Some(y) = b, x < y {
-    use(x, y);
-}
-
-guard flag, let .Some(token) = session else {
-    return;
-}
-
-while let .Some(x) = next(), x > 0 {
-    process(x);
-}
+let xs = [3, 1, 2];                       // Array[Int64]
+let ages: [String: Int64] = ["ana": 31];  // Dictionary
+let first = xs(0);                        // panics out of bounds
+let maybe = xs(checked: 5);               // Optional
+let middle = xs(1..<3);                   // &Slice[Int64], no copy
+let head = xs.first ?? 0;                 // first / last / isEmpty / count are properties
+let evens = xs.filter(where: { it % 2 == 0 });
+let doubled = xs.map { it * 2 };          // Slice.map takes its closure positionally
+let total = xs.iter().fold(from: 0, by: { acc, x in acc + x });
+let big = xs.iter().find(where: { it > 1 });
+let sorted = xs.sorted(by: { a, b in a < b });
+var names: Array[String] = [];
+names.append("ana");
+var d: [String: Int64] = [:];
+d("bob") = 40;                            // insert or overwrite
 ```
 
-`Optional` also has dedicated patterns: `some <binding>` matches `.Some` and
-binds the value, `null` matches `.None`.
+Lazy iterator adapters label their closure: `iter().map(as:)`,
+`iter().filter(where:)`. `Slice` methods (`map`, `filter`, `sorted`, …) are
+eager and return `Array`. If a trailing closure fails with "wrong label",
+spell the label.
+
+## Errors
+
+`T throws E` is `Result[T, E]`. `throw` returns the error; a bare success
+value is promoted to `.Ok` in return and tail position.
 
 ```kestrel
-match maybe {
-    some x => use(x),
-    null => fallback()
-}
-```
+module Parse
 
-# Loops And Ranges
+enum ParseError { case Empty case Bad(String) }
 
-`for … in …` iterates anything iterable — ranges, arrays, dictionaries. `while`
-loops on a condition.
-
-```kestrel
-for i in 0..<10 {
-    print(i);
+func parse(text: &StringSlice) -> Int64 throws ParseError {
+    if text.isEmpty { throw ParseError.Empty; }
+    guard let some n = Int64(parsing: text) else { throw .Bad(text.toOwned()); }
+    n
 }
 
-for item in numbers {
-    process(item);
+func twice(text: &StringSlice) -> Int64 throws ParseError {
+    let n = try parse(text);              // propagate the error
+    n * 2
 }
 
-while count > 0 {
-    count -= 1;
-}
-```
-
-Ranges are values. `..<` excludes the upper bound; `..=` includes it. One-sided
-ranges omit a bound.
-
-```kestrel
-let upTo = 0..<10;       // 0,1,…,9
-let through = 0..=10;    // 0,1,…,10
-let fromFive = 5..;      // 5,6,7,… (unbounded upper)
-let belowTen = ..<10;    // unbounded lower, exclusive
-let throughTen = ..=10;  // unbounded lower, inclusive
-```
-
-One-sided ranges also serve as slice indices and `match` patterns. There is no
-bare `..5`; write `..<5` or `..=5`.
-
-# Closures
-
-Closures are first-class values and capture by value. Captured variables are
-read-only inside the closure by default.
-
-```kestrel
-let add = { (a: Int64, b: Int64) in a + b };
-let double: (Int64) -> Int64 = { it * 2 };
-numbers.map { it * 2 };
-```
-
-Use `it` only for single-argument closures when the expected function type is
-known.
-
-# Protocols, Generics, And Extensions
-
-Protocols define requirements for methods, properties, static methods,
-initializers, and associated types. Conformance is explicit.
-
-```kestrel
-protocol Drawable {
-    func draw();
-}
-
-struct Circle {
-    var radius: Float64;
-}
-
-extend Circle: Drawable {
-    func draw() { }
+@main
+func main() -> Int64 {
+    match twice("21") {
+        .Ok(v) => println(v),
+        .Err(.Empty) => println("empty"),
+        .Err(_) => println("bad")
+    };
+    0
 }
 ```
 
-Generic declarations use square brackets. Constraints are expressed with
-protocol bounds and `where` clauses. Generics are monomorphized.
+`try` covers the whole postfix chain after it (`try a.b().c()`) and also works
+on `Optional`. To fall back instead of propagating, drop the `try`:
+`mayFail(n) ?? 0` (a `Result` coalesces like an `Optional`).
+
+## Optional chaining, pipes, placeholders
 
 ```kestrel
-struct Box[T] {
-    var value: T;
+module Chains
+
+struct Address { var city: String }
+struct User { var name: String var address: Address? }
+struct Counter { static var total: Int64 = 0 }    // stored static, read as Counter.total
+
+func greet(name: &StringSlice) -> String { "hi \(name)" }
+func clamp(value: Int64, min lo: Int64, max hi: Int64) -> Int64 {   // labels, so callers write min:/max:
+    if value < lo { lo } else if value > hi { hi } else { value }
 }
 
-func max[T](a: T, b: T) -> T where T: Comparable {
-    if a.greaterThan(other: b) { a } else { b }
-}
+@main
+func main() -> Int64 {
+    let user: User? = User(name: "ana", address: Address(city: "Oslo"));
+    let city = user?.address?.city ?? "nowhere";   // the chain is Optional; ?? ends it
+    var maybe: User? = null;
+    maybe?.name = "bo";                            // assigns only when there is a value
 
-extend Box[T] where T: Equatable {
-    func equals(other: Box[T]) -> Bool {
-        self.value == other.value
+    let n = 300 |> clamp(_, min: 0, max: 255);     // `_` marks the slot the value fills
+    let hello = "ana" |> greet;                    // plain function: called with the value
+    let addTen = clamp(_, min: 10, max: 100);      // `_` outside a pipe builds a closure
+    Counter.total += 1;
+    println("\(city) \(n) \(hello) \(addTen(3)) \(Counter.total)");
+    0
+}
+```
+
+- `a?.b.c()` is one chain: everything after the first `?.` is skipped on `null`
+  and the result is always `Optional`. A binary operator, `|>` or `)` ends it.
+- `|>` binds loosest of all operators (`a + b |> f` is `f(a + b)`). A call with
+  no `_` on the right is *called with its result*: write `sub(_, 1)`, not `sub(1)`.
+- `_.name` inside the call reads a member of the piped value: `user |> greet(_.name)`.
+
+## Unsafe code and C
+
+```kestrel
+module Ffi
+
+@extern(.C, mangleName: "abs")
+func cAbs(x: Int32) -> Int32                 // a C function; no body
+
+@main
+func main() -> Int64 {
+    let a = unsafe cAbs(-3);                 // every extern call needs `unsafe`
+    let total = unsafe {                     // a block form for several statements
+        let b = cAbs(-4);
+        a + b
+    };
+    println("\(total)");
+    0
+}
+```
+
+- `unsafe` covers the whole postfix chain after it, like `try`. A use outside
+  one is E641; an `unsafe` that covers nothing unsafe warns (E642).
+- The body of an `unsafe func` is not itself an unsafe context; each use inside
+  still needs `unsafe`.
+- Extern parameter and return types must be `FFISafe` (fixed-width numbers,
+  `Pointer[T]`, `CString`, `@layout(.C)` structs). Raw memory goes through
+  `std.memory` (`Pointer[T]`, `Allocator`), and its reads and writes are unsafe too.
+
+## Protocols, generics, extensions (short)
+
+```kestrel
+protocol Describe { func describe() -> String }
+extend Point: Describe { func describe() -> String { "(\(self.x), \(self.y))" } }
+extend Describe { func shout() -> String { self.describe().uppercased() } }   // default method
+
+func show[T](value: T) -> String where T: Describe { value.describe() }
+func showAny(value: any Describe) -> String { value.describe() }              // boxed
+extend Box[T] where T: Equatable { }                                          // conditional
+extend[T] Int64: Reads[T] { }       // params the target doesn't bind are declared on `extend`
+```
+
+Generic parameters are implicitly `Copyable`, `Static` and `Sized`; relax
+with `where T: not Copyable` etc. Details and existential boxes are in
+[types.md](types.md).
+
+## Properties and subscripts
+
+```kestrel
+struct Rect {
+    var w: Float64
+    var h: Float64
+    var area: Float64 { self.w * self.h }              // computed, getter shorthand
+    lazy var label: String = "rect"                    // computed once, on first read
+    var scale: Float64 = 1.0 {
+        didSet { println("scale is now \(self.scale)"); }
+    }
+    subscript(index: Int64) -> Float64 {
+        get { if index == 0 { self.w } else { self.h } }
+        set { if index == 0 { self.w = newValue; } else { self.h = newValue; } }
     }
 }
 ```
 
-Prefer generic, protocol-constrained code over untyped helpers or runtime type
-checks.
+Failable members (`var first?: T`, `subscript(checked i: Int64)? -> T`) return
+`Optional`. `ref` / `mutating ref` accessors lend in place
+(see [references.md](references.md)).
 
-Opaque types use `some P`. As a parameter, `some P` is sugar for a generic
-(`func f(x: some P)` ≡ `func f[T: P](x: T)`, statically dispatched and
-monomorphized). In return or field position, `some P` hides one concrete type
-from callers while the callee still knows it.
+## Style
 
-```kestrel
-func makeClock() -> some Clock { SystemClock() }  // caller sees `some Clock`
-func run(db: some SqliteExecutor) { }             // generic sugar
-```
+The std's naming rules; match them so your APIs read like the std:
 
-Existential `any P` types are not in this language version yet — use generics or
-`some P`.
+- `PascalCase` types, `camelCase` everything else, no abbreviations in public names.
+- Mutating verb vs. non-mutating participle: `sort()` / `sorted()`, `trim` / `trimmed()`.
+- Properties for state (`count`, `isEmpty`, `first`), methods for work (`iter()`, `collect()`).
+- Labels are prepositions: `where:`, `by:`, `from:`, `of:`, `at:`, `as:`, `byKey:`.
+- `to*` converts and allocates (`toOwned()`, `toArray()`); `as*` views (`asSlice()`).
+- Prefer `guard` and early returns over nesting; `for` over `while`.
 
-# Errors
+## Gotchas
 
-Kestrel uses typed errors through `Result[T, E]` and `throws` sugar. Recoverable
-errors should be values, not unchecked exceptions.
+- `get`, `set`, `as`, `protocol` are keywords; they can't be parameter names.
+- `let _ = expr;` needs its `;` even as the only statement in a body.
+- A closure stored in a field is called with parens outside the type: `(h.action)()`.
+- Normal closures that capture can't be returned or stored (E494). Write an
+  `any` or `some` (or `any consuming`) function type where the closure is expected.
+- A reference to a slice can't cross an `if`/`match` merge (E497). Bind it
+  before the branch, or make each arm produce an owned value.
+- `F.Type` metatypes and `async` don't exist yet.
+- String length: `s.bytes.count` (O(1)) or `s.chars.count` (O(n)). There's no `s.count`.
 
-```kestrel
-enum FileError {
-    case NotFound
-    case PermissionDenied
-}
+## Maintaining this skill
 
-func readFile(path: String) -> String throws FileError {
-    throw FileError.NotFound;
-}
+This folder ships twice: as `write-kestrel` in
+https://github.com/kestrellang/kestrel (`.claude/skills/write-kestrel/`), the
+source, and as the `kestrel` skill of the Claude Code and Codex plugin in
+https://github.com/kestrellang/kestrel-plugin (`plugins/kestrel/skills/kestrel/`).
+Edit the source, then copy the folder over; only `SKILL.md`'s `name` and
+`description` differ.
 
-func loadConfig() -> String throws FileError {
-    try readFile(path: "config.toml")
-}
-```
-
-Handle errors explicitly with `match` or propagate them with `try`.
-
-# Modules And Imports
-
-Kestrel files can declare a module and import other modules. Imports may be
-renamed or grouped.
-
-```kestrel
-module myapp.utils
-
-import std.collections.Array
-import std.io as IO
-import quill.(Encoder, Decoder)
-import graphics.(Widget as WidgetA)
-public import internal.types.Core
-```
-
-Package and module names are lowercase (`http`, `quill`, `myapp.utils`); the
-types and symbols imported from them stay `PascalCase`.
-
-The standard library is auto-imported for common language and runtime
-functionality. Do not add broad `std.*` imports unless the project or docs
-explicitly use them.
-
-# Entry Point
-
-An executable's entry point is the function annotated with `@main`. This is
-explicit — a function is not special just because it is named `main`. It may
-return `()` or an integer exit code.
-
-```kestrel
-@main
-func main() {
-    print("hello");
-}
-```
-
-# Libraries
-
-Prefer existing first-party libraries before writing new helpers for common
-tasks. Package names are lowercase; each has reference docs at
-`kestrel-lang.com/flock/kestrel/<name>` and is added under `[dependencies]` as
-`"kestrel/<name>"`.
-
-- `clutch` — CLI argument parsing and command definitions.
-  (`kestrel-lang.com/flock/kestrel/clutch`)
-- `quill` — serialization/deserialization value model.
-  (`kestrel-lang.com/flock/kestrel/quill`)
-- `quill-json` — JSON parsing/emitting through Quill values.
-  (`kestrel-lang.com/flock/kestrel/quill-json`)
-- `quill-toml` — TOML parsing/emitting through Quill values.
-  (`kestrel-lang.com/flock/kestrel/quill-toml`)
-- `http` — HTTP methods, status codes, headers, URLs, cookies, wire helpers.
-  (`kestrel-lang.com/flock/kestrel/http`)
-- `swoop` — HTTP client. (`kestrel-lang.com/flock/kestrel/swoop`)
-- `perch` — HTTP server/router framework.
-  (`kestrel-lang.com/flock/kestrel/perch`)
-- `html-builder` — HTML construction.
-  (`kestrel-lang.com/flock/kestrel/html-builder`)
-- `datetime` — dates, times, instants, and time zones.
-  (`kestrel-lang.com/flock/kestrel/datetime`)
-- `crypto` — hashing and cryptographic primitives.
-  (`kestrel-lang.com/flock/kestrel/crypto`)
-- `uuid` — UUID generation and parsing.
-  (`kestrel-lang.com/flock/kestrel/uuid`)
-- `talon-sqlite` — SQLite bindings.
-  (`kestrel-lang.com/flock/kestrel/talon-sqlite`)
-
-`flock` (package manager) and `jessup` (toolchain manager) are CLI tools, not
-libraries — see Install And Tools.
-
-# Packages And Documentation
-
-Published packages live in the Flock registry at
-`https://registry.kestrel-lang.com` and are browsable at `kestrel-lang.com/flock`
-— each package has a page at `kestrel-lang.com/flock/<org>/<package>` (for
-example `kestrel-lang.com/flock/kestrel/quill`). To use one, add it under
-`[dependencies]` in `flock.toml` (as `"<org>/<package>" = "<version>"`) and run
-`flock update`; there is no `flock add` subcommand.
-
-```toml
-[dependencies]
-"kestrel/quill" = "^0.1.0"
-"kestrel/http" = "^0.1.0"
-```
-
-For authoritative, up-to-date APIs, prefer published references over guessing
-signatures:
-
-- Standard-library reference: `kestrel-lang.com/reference/stdlib`.
-- Context7: the stdlib API reference is indexed at
-  `https://context7.com/websites/kestrel-lang_reference_stdlib` — query it (via
-  the Context7 MCP) for up-to-date stdlib and language docs instead of guessing
-  signatures.
-- Source, issues, and the `context7.json` config:
-  `github.com/kestrellang/kestrel`.
-
-# Style
-
-- Use `PascalCase` for types, protocols, enum names, and enum cases.
-- Use `camelCase` for functions, methods, fields, variables, and local
-  constants.
-- Use lowercase for package and module names (`http`, `myapp.utils`).
-- Prefer `let`; use `var` only when the binding mutates.
-- Use explicit integer widths in public APIs.
-- Prefer labeled parameters when positional arguments would be unclear.
-- Prefer methods/extensions when behavior naturally belongs to a type.
-- Prefer protocols and generic constraints over untyped or stringly typed APIs.
-- Keep ownership visible: use `mutating` and `consuming` intentionally.
-
-# Gotchas
-
-- Boolean logic is `and` / `or` / `not`, not `&&` / `||` / boolean `!`.
-- `!` is the never type, postfix force-unwrap, and bitwise NOT — never boolean negation.
-- Interpolate with `"\(expr)"`, not `"\{expr}"`; raw strings are `#"..."#`.
-- Index collections with parentheses: `array(i)`, not `array[i]` (brackets are generics).
-- Ranges: `a..<b` exclusive, `a..=b` inclusive; one-sided `a..`, `..<b`, `..=b` (no bare `..b`).
-- Iterate with `for x in seq { }`; the entry point is `@main func main()`.
-- Optionals: `null` is `.None`; unwrap with `??`, `if let`, or postfix `!`. No `?.` chaining.
-- Match `Optional` with `some x` / `null`, or with `.Some(x)` / `.None`.
-- `if` / `while` / `guard` chain comma-separated bindings and boolean conditions.
-- `Cloneable` runs a custom `clone()` on every implicit copy (e.g. refcount bump).
-- Package and module names are lowercase; existentials (`any P`) are not in this version.
-- Single-name parameters have no external label: `foo(42)`, not `foo(x: 42)`.
-- Memberwise initializers use field labels: `Point(x: 1, y: 2)`.
-- Custom initializers follow normal parameter-label rules.
-- Methods never declare `self` as a parameter.
-- Generic arguments use square brackets: `Array[Int64]`, not `Array<Int64>`.
-- `match` arms use `=>`, not `case`.
-- Labeled enum associated values require labels in construction and patterns.
-- Recursive enums require `indirect`.
-- Closures capture by value.
-- `it` only exists in single-argument closures with known expected type.
-- `!` is the never type.
-- Avoid broad `std.*` imports; common standard-library APIs are auto-imported.
-- Do not rely on implicit numeric or pointer conversions.
+Every ```` ```kestrel ```` block in these files that starts with a `module`
+line is a whole program and must compile and run on the current compiler.
+Fragments (no `module` line) are illustrations. When a std API or rule
+changes, fix it here and in the matching side file. The skill is used
+outside the Kestrel repo, so never point at repo paths: link the website or
+tell the reader how to find the installed std, and don't copy long API lists.
